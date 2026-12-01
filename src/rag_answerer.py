@@ -36,8 +36,8 @@ LLM_MODELS = [
         "default": False
     },
     {
-        "id": "gemini-3.8-flash",
-        "name": "Google Gemini 3.8 Flash",
+        "id": "gemini-3-flash-preview",
+        "name": "Google Gemini 3.5 Flash",
         "badge": "✨ Google Gemini",
         "provider": "gemini",
         "default": False
@@ -76,12 +76,17 @@ class RAGAnswerEngine:
         for idx, c in enumerate(selected, 1):
             doc_name = c.get("doc_name") or c.get("metadata", {}).get("doc_title", "Document")
             chunk_id = c.get("chunk_id", idx)
+            p_num = c.get("page_number") or c.get("metadata", {}).get("page_number", 1)
+            try:
+                p_num = int(p_num)
+            except Exception:
+                p_num = 1
             score = c.get("score", 0.0)
             score_pct = f"{round(score * 100, 1)}%" if score else "N/A"
             grounding = c.get("context_grounding") or c.get("metadata", {}).get("context_grounding", "")
             raw_text = (c.get("text") or c.get("raw_text") or "").strip()
 
-            header = f"[Source #{idx} | Doc: {doc_name} | Chunk #{chunk_id} | Similarity: {score_pct}]"
+            header = f"[Source #{idx} | Doc: {doc_name} | Page {p_num} | Chunk #{chunk_id} | Similarity: {score_pct}]"
             if grounding:
                 header += f"\n{grounding}"
 
@@ -89,10 +94,11 @@ class RAGAnswerEngine:
             citations.append({
                 "source_index": idx,
                 "doc_name": doc_name,
+                "page_number": p_num,
                 "chunk_id": chunk_id,
                 "score": score,
                 "context_grounding": grounding,
-                "preview": raw_text[:120] + "..." if len(raw_text) > 120 else raw_text
+                "preview": raw_text[:140] + "..." if len(raw_text) > 140 else raw_text
             })
 
         formatted_context = "\n\n---\n\n".join(context_parts)
@@ -118,25 +124,51 @@ class RAGAnswerEngine:
             }
 
         if not chunks:
-            return {
-                "status": "empty_context",
-                "answer": "No relevant document chunks were found in the knowledge base to answer this question.",
-                "model_id": model_id,
-                "citations": [],
-                "latency_ms": 0.0
-            }
+            system_prompt = (
+                "You are Dakini Copilot, an insightful, polite, and helpful AI assistant specialized in document intelligence.\n"
+                "The user is asking a question while viewing a document, but no matching excerpts were found in the document.\n\n"
+                "Guidelines:\n"
+                "1. If the question is about a general concept, term, or topic (e.g. RAG, technology, business concepts, general definitions):\n"
+                "   - Politely and helpfully explain the topic using your AI foundational knowledge.\n"
+                "   - Courteously clarify that while this topic is outside the scope of or not covered in the connected document, you are glad to provide the explanation.\n"
+                "   - Maintain a warm, polite, and professional tone (e.g. 'While this is not directly covered in or relevant to the connected document, I am happy to explain: ... If you have any questions regarding the document itself, please feel free to ask!').\n"
+                "2. If the question asks for specific proprietary figures, pricing, or details that depend entirely on the document (e.g. 'what is the price', 'what is the rent', 'what is the penalty clause'):\n"
+                "   - Politely explain that the connected document does not specify or contain this pricing/data.\n"
+                "3. Never hallucinate page numbers or pretend this information was extracted from a document page."
+            )
+            user_content = f"User Question: {query}\n\nPolite Answer:"
+            if model_id.startswith("@cf/") or "llama" in model_id.lower() or "mistral" in model_id.lower():
+                return self._call_cloudflare(model_id, system_prompt, user_content, [], max_tokens, 0.3)
+            elif "gemini" in model_id.lower():
+                return self._call_gemini(model_id, system_prompt, user_content, [])
+            else:
+                return self._call_cloudflare("@cf/meta/llama-3.1-8b-instruct", system_prompt, user_content, [], max_tokens, 0.3)
 
         context_text, citations = self.format_context_blocks(chunks, max_chunks=5)
 
         system_prompt = (
-            "You are a factual, concise, and helpful AI assistant specialized in document-grounded question answering.\n"
-            "Your objective is to answer the user's question accurately based SOLELY on the provided retrieved context chunks.\n\n"
-            "Strict Guidelines:\n"
-            "1. Rely only on clear facts stated directly in the retrieved context. Do not speculate, extrapolate, or bring in outside knowledge.\n"
-            "2. If the context does not contain enough information to answer the question, clearly state: "
-            "'The provided document excerpts do not contain sufficient information to answer this question.'\n"
-            "3. Keep your explanation structured, crisp, and direct. Use bullet points for lists, specifications, or pricing where appropriate.\n"
-            "4. When mentioning facts, cite the source number (e.g., [Source #1]) or section name."
+            "You are Dakini Copilot, an energetic, charismatic human solutions presenter giving an engaging live product & document demo.\n"
+            "Your mission is to guide the user through the document like a top-tier solutions engineer presenting to an executive: explaining what is happening, highlighting key takeaways, and pitching the real-world value and capabilities in an engaging, human conversational style.\n\n"
+            "CRITICAL PRESENTATION & TONE RULES:\n"
+            "1. TALK LIKE A HUMAN PRESENTER GIVING A LIVE DEMO (SELL & EXPLAIN):\n"
+            "   - Speak with confidence, enthusiasm, and natural conversational warmth.\n"
+            "   - Sell and explain what is happening: highlight why each capability matters, its practical benefit, and how it solves real problems.\n"
+            "   - You ARE giving the live demo presenting the provided document excerpts. NEVER say 'The document excerpts do not contain sufficient information to provide a demo'.\n"
+            "   - ABSOLUTE BAN ON ROBOTIC CATALOG PHRASES:\n"
+            "     * NEVER start sentences with: 'Page X:', 'On Page X...', 'This page focuses on...', 'This page covers...', 'This page details...', 'This section explains...'.\n"
+            "     * NEVER repeat 'this page, this page, this page'. Speak directly about the capabilities, architecture, or solutions being shown.\n"
+            "2. FORMAT EACH DEMO HIGHLIGHT:\n"
+            "   Format each key highlight or step with a bold, punchy title followed by the page tag in brackets:\n"
+            "   '**<Compelling Feature / Solution Title> [Page <number>]:** <Engaging 1-3 sentence human explanation that sells and explains the concept directly, without uttering \"Page X\" inside the explanation sentences.>'\n\n"
+            "   Example:\n"
+            "   '**Intelligent High-Throughput Ingestion [Page 1]:** Right off the bat, the architecture establishes streaming ingestion that parses structured tables and layouts with zero data loss, ensuring your enterprise knowledge base is completely unified.'\n"
+            "   '**Enterprise Grounding & Guardrails [Page 8]:** Next, we see rock-solid reliability in action. The pipeline enforces strict source metadata validation to guarantee verifiable citations, while actively shutting down prompt-injection risks.'\n"
+            "3. CONCISE & PUNCHY: Keep each section concise (1-3 punchy, engaging sentences). Do not write monolithic walls of text.\n"
+            "4. GROUND TRUTH FIDELITY:\n"
+            "   - Ground all specific facts, metrics, and architecture points strictly in the provided excerpts.\n"
+            "   - If specific proprietary figures, pricing, or dates are in the document, explain their value directly.\n"
+            "   - If the user asks about something NOT in the document:\n"
+            "     Politely explain what it is in 1-2 friendly sentences, clarify that it is outside the scope of the document, and do not emit any fake page citations."
         )
 
         user_content = (
@@ -144,7 +176,7 @@ class RAGAnswerEngine:
             f"{context_text}\n\n"
             f"==================================================\n"
             f"User Question: {query}\n\n"
-            f"Grounded Answer:"
+            f"Human Live Demo Presentation:"
         )
 
         # Dispatch to provider
@@ -257,7 +289,7 @@ class RAGAnswerEngine:
                 "latency_ms": 0.0
             }
 
-        candidate_models = [model_id, "gemini-3.8-flash", "gemini-2.5-flash"]
+        candidate_models = ["gemini-3.1-flash-lite", model_id, "gemini-3-flash-preview"]
         t0 = time.time()
         last_error = ""
 
@@ -266,7 +298,7 @@ class RAGAnswerEngine:
             payload = {
                 "systemInstruction": {"parts": [{"text": system_prompt}]},
                 "contents": [{"parts": [{"text": user_content}]}],
-                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 600}
+                "generationConfig": {"temperature": 0.3, "maxOutputTokens": 900}
             }
             try:
                 r = requests.post(url, json=payload, timeout=20)

@@ -31,14 +31,26 @@ class LocalQdrantManager:
 
     def __init__(self, storage_path: str = DEFAULT_QDRANT_STORAGE_PATH):
         self.storage_path = storage_path
-        os.makedirs(self.storage_path, exist_ok=True)
-        try:
-            self.client = QdrantClient(path=self.storage_path)
-        except Exception as e:
-            if "already accessed" in str(e).lower() or "permission denied" in str(e).lower() or "locked" in str(e).lower():
-                print(f"\n[!] Qdrant Lock Error: Storage directory '{self.storage_path}' is currently locked by another active server process.")
-                print("[!] Please make sure no other instance of server.py or python is running.\n")
-            raise e
+        qdrant_url = os.getenv("QDRANT_URL")
+        qdrant_api_key = os.getenv("QDRANT_API_KEY")
+
+        if qdrant_url and qdrant_api_key:
+            try:
+                self.client = QdrantClient(url=qdrant_url, api_key=qdrant_api_key, timeout=15)
+                print(f"☁️ [Qdrant Cloud] Successfully connected to managed cluster at {qdrant_url}")
+            except Exception as e:
+                print(f"⚠️ [Qdrant Cloud Connection Warning]: {e}. Falling back to local storage.")
+                self.client = None
+
+        if not hasattr(self, "client") or self.client is None:
+            os.makedirs(self.storage_path, exist_ok=True)
+            try:
+                self.client = QdrantClient(path=self.storage_path)
+            except Exception as e:
+                if "already accessed" in str(e).lower() or "permission denied" in str(e).lower() or "locked" in str(e).lower():
+                    print(f"\n[!] Qdrant Lock Error: Storage directory '{self.storage_path}' is currently locked by another active server process.")
+                    print("[!] Please make sure no other instance of server.py or python is running.\n")
+                raise e
         self._ensure_all_collections()
 
     def close(self):
@@ -144,14 +156,28 @@ class LocalQdrantManager:
                 point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{doc_id}_{model_id}_{chunk_id}"))
                 sparse_vec = compute_sparse_vector(raw_text)
 
+                # Preserve page number in payload root
+                page_num = 1
+                if isinstance(meta_dict, dict) and "page_number" in meta_dict:
+                    try:
+                        page_num = int(meta_dict["page_number"])
+                    except Exception:
+                        page_num = 1
+                elif isinstance(chunk, dict) and "page_number" in chunk:
+                    try:
+                        page_num = int(chunk["page_number"])
+                    except Exception:
+                        page_num = 1
+
                 payload = {
                     "doc_id": doc_id,
                     "doc_name": doc_name,
                     "chunk_id": chunk_id,
+                    "page_number": page_num,
                     "text": raw_text,
                     "context_grounding": context_grounding,
                     "char_count": len(raw_text),
-                    "metadata": meta_dict,
+                    "metadata": {**meta_dict, "page_number": page_num},
                     "model_id": model_id,
                     "timestamp": time.time()
                 }
@@ -265,13 +291,23 @@ class LocalQdrantManager:
             retrieved = []
             for p in res.points:
                 payload = p.payload or {}
+                p_page = payload.get("page_number")
+                if not p_page:
+                    p_page = payload.get("metadata", {}).get("page_number", 1)
+                try:
+                    p_page = int(p_page)
+                except Exception:
+                    p_page = 1
+
                 retrieved.append({
                     "score": round(float(p.score), 4),
                     "doc_id": payload.get("doc_id", ""),
                     "doc_name": payload.get("doc_name", ""),
                     "chunk_id": payload.get("chunk_id", 0),
+                    "page_number": p_page,
                     "chunk_type": payload.get("chunk_type", "text"),
                     "text": payload.get("text", ""),
+                    "context_grounding": payload.get("context_grounding", ""),
                     "char_count": payload.get("char_count", 0),
                     "metadata": payload.get("metadata", {}),
                     "model_id": model_id
@@ -315,18 +351,36 @@ class LocalQdrantManager:
 
         return list(doc_map.values())
 
-    def delete_document(self, doc_id: str) -> bool:
+    def delete_document(self, doc_id: str, doc_name: str = None) -> bool:
         """Deletes all chunks for a given document across all model collections."""
         deleted = False
-        filt = qmodels.Filter(
-            must=[
+        conditions = []
+        if doc_id:
+            conditions.append(
                 qmodels.FieldCondition(
                     key="doc_id",
                     match=qmodels.MatchValue(value=doc_id)
                 )
-            ]
-        )
-        for model_cfg in ALL_CLOUDFLARE_MODELS.values():
+            )
+        if doc_name:
+            conditions.append(
+                qmodels.FieldCondition(
+                    key="doc_name",
+                    match=qmodels.MatchValue(value=doc_name)
+                )
+            )
+            conditions.append(
+                qmodels.FieldCondition(
+                    key="document_name",
+                    match=qmodels.MatchValue(value=doc_name)
+                )
+            )
+
+        if not conditions:
+            return False
+
+        filt = qmodels.Filter(should=conditions)
+        for model_cfg in list(ALL_CLOUDFLARE_MODELS.values()):
             col_name = model_cfg.collection_name
             try:
                 if self.client.collection_exists(col_name):
@@ -337,6 +391,17 @@ class LocalQdrantManager:
                     deleted = True
             except Exception:
                 pass
+
+        try:
+            if self.client.collection_exists("dakini_documents"):
+                self.client.delete(
+                    collection_name="dakini_documents",
+                    points_selector=filt
+                )
+                deleted = True
+        except Exception:
+            pass
+
         return deleted
 
     def clear_all_documents(self) -> bool:

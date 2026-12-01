@@ -105,7 +105,85 @@ class ChunkingHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
 
-        if parsed.path == "/api/chunk":
+        if parsed.path == "/api/rag_search":
+            content_len = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_len)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except Exception as e:
+                self._send_json({"error": "Invalid JSON: " + str(e)}, 400)
+                return
+
+            query = payload.get("query", "").strip()
+            doc_id = payload.get("doc_id")
+            doc_ids = [doc_id] if doc_id else (payload.get("doc_ids") or None)
+            top_k = int(payload.get("top_k", 4))
+            embed_model = payload.get("model_id", "@cf/baai/bge-m3")
+
+            import dakini_rag_engine as dre
+            dre.set_instances(embedder_inst=embedder, qdrant_inst=qdrant_manager, answerer_inst=rag_answerer)
+            res = dre.search_rag(query, doc_ids=doc_ids, top_k=top_k, model_id=embed_model)
+            self._send_json(res)
+            return
+
+        elif parsed.path == "/api/rag_query":
+            content_len = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_len)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except Exception as e:
+                self._send_json({"error": "Invalid JSON: " + str(e)}, 400)
+                return
+
+            query = payload.get("query", "").strip()
+            doc_id = payload.get("doc_id")
+            doc_ids = [doc_id] if doc_id else (payload.get("doc_ids") or None)
+            top_k = int(payload.get("top_k", 4))
+            llm_model = payload.get("llm_model", "gemini-3.5-flash")
+            embed_model = payload.get("model_id", "@cf/baai/bge-m3")
+
+            import dakini_rag_engine as dre
+            dre.set_instances(embedder_inst=embedder, qdrant_inst=qdrant_manager, answerer_inst=rag_answerer)
+            res = dre.query_rag(query, doc_ids=doc_ids, top_k=top_k, model_id=embed_model, llm_model=llm_model)
+            self._send_json(res)
+            return
+
+        elif parsed.path == "/api/index_file":
+            content_len = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_len)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except Exception as e:
+                self._send_json({"error": "Invalid JSON: " + str(e)}, 400)
+                return
+
+            file_path = payload.get("file_path")
+            file_url = payload.get("file_url")
+            data_base64 = payload.get("data_base64")
+            doc_id = payload.get("doc_id")
+            doc_name = payload.get("doc_name")
+            model_id = payload.get("model_id", "@cf/baai/bge-m3")
+
+            import base64
+            file_bytes = base64.b64decode(data_base64) if data_base64 else None
+
+            import dakini_rag_engine as dre
+            dre.set_instances(embedder_inst=embedder, qdrant_inst=qdrant_manager, answerer_inst=rag_answerer)
+            try:
+                res = dre.index_document(
+                    file_path=file_path,
+                    doc_id=doc_id,
+                    doc_name=doc_name,
+                    model_ids=[model_id],
+                    file_url=file_url,
+                    file_bytes=file_bytes
+                )
+                self._send_json(res)
+            except Exception as e:
+                self._send_json({"error": str(e)}, 500)
+            return
+
+        elif parsed.path == "/api/chunk":
             content_len = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(content_len)
             try:
@@ -477,12 +555,13 @@ class ChunkingHandler(BaseHTTPRequestHandler):
                 return
 
             doc_id = payload.get("doc_id")
-            if not doc_id:
-                self._send_json({"error": "doc_id is required"}, 400)
+            doc_name = payload.get("doc_name")
+            if not doc_id and not doc_name:
+                self._send_json({"error": "doc_id or doc_name is required"}, 400)
                 return
 
-            success = qdrant_manager.delete_document(doc_id)
-            self._send_json({"status": "success", "deleted_doc_id": doc_id, "success": success})
+            success = qdrant_manager.delete_document(doc_id, doc_name=doc_name)
+            self._send_json({"status": "success", "deleted_doc_id": doc_id, "deleted_doc_name": doc_name, "success": success})
 
         elif parsed.path == "/api/clear_all":
             qdrant_manager.clear_all_documents()
@@ -564,6 +643,44 @@ class ChunkingHandler(BaseHTTPRequestHandler):
                     break
 
             self._send_json({"text": extracted_text, "filename": filename})
+
+        elif parsed.path == "/api/document_full_pages":
+            content_len = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(content_len)
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except Exception as e:
+                self._send_json({"error": "Invalid JSON: " + str(e)}, 400)
+                return
+
+            file_path = payload.get("file_path", "").strip()
+            file_url = (payload.get("file_url") or "").strip()
+            data_base64 = payload.get("data_base64")
+            filename = payload.get("doc_name") or payload.get("filename") or os.path.basename(file_path or "document.pdf")
+
+            from chunking_studio.src.document_parsers import parse_document_pages
+            try:
+                if data_base64:
+                    import base64
+                    pages = parse_document_pages(base64.b64decode(data_base64), filename)
+                elif file_url:
+                    import urllib.request
+                    with urllib.request.urlopen(file_url, timeout=30) as resp:
+                        pages = parse_document_pages(resp.read(), filename)
+                elif file_path and os.path.exists(file_path):
+                    pages = parse_document_pages(file_path, filename)
+                else:
+                    self._send_json({"error": f"Document source not found in R2 or path: {filename}"}, 404)
+                    return
+
+                self._send_json({
+                    "status": "success",
+                    "filename": filename,
+                    "page_count": len(pages),
+                    "pages": pages
+                })
+            except Exception as e:
+                self._send_json({"error": f"Failed to extract document pages: {str(e)}"}, 500)
 
         else:
             self.send_error(404, "Not Found")
